@@ -1,0 +1,65 @@
+# Git
+.git
+.gitignore
+
+# Python
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.so
+*.egg
+*.egg-info
+dist
+build
+.eggs
+.pytest_cache
+.coverage
+htmlcov
+.tox
+
+# Virtual environments
+venv/
+env/
+ENV/
+.venv
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project specific
+ssl_certs/
+backups/
+vault/data/
+*.log
+logs/
+
+# Docker
+docker-compose.yml
+.dockerignore
+Dockerfile
+
+# Documentation
+*.md
+docs/
+
+# CI/CD
+.gitlab-ci.yml
+.github/
+
+# Tests (if not needed in image)
+tests/
+pytest.ini
+
+# Monitoring configs (not needed in app container)
+monitoring/
+infrastructure/
+scripts/

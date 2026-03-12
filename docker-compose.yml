@@ -1,0 +1,315 @@
+networks:
+  frontend:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.10.1.0/24
+  backend:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.10.2.0/24
+  monitoring:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.10.3.0/24
+  data:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.10.4.0/24
+  infrastructure:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.10.5.0/24
+
+volumes:
+  postgres_data:
+  vault_data:
+  grafana_data:
+  prometheus_data:
+  loki_data:
+  bind_data:
+
+services:
+  # ========== INFRASTRUCTURE LAYER ==========
+  
+  # DNS Server (Bind9)
+  dns:
+    image: ubuntu/bind9:latest
+    container_name: librarytech-dns
+    environment:
+      - BIND9_USER=root
+      - TZ=America/Sao_Paulo
+    volumes:
+      - bind_data:/var/cache/bind
+      - ./infrastructure/dns/named.conf:/etc/bind/named.conf
+      - ./infrastructure/dns/zones:/etc/bind/zones
+    # Porta 53 não exposta no host (systemd-resolved usa a porta)
+    # DNS funciona internamente via rede Docker
+    networks:
+      infrastructure:
+        ipv4_address: 10.10.5.10
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "pgrep", "named"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # NTP Server
+  ntp:
+    image: cturra/ntp:latest
+    container_name: librarytech-ntp
+    ports:
+      - "123:123/udp"
+    environment:
+      - NTP_SERVERS=a.ntp.br,b.ntp.br,c.ntp.br
+      - LOG_LEVEL=0
+    networks:
+      infrastructure:
+        ipv4_address: 10.10.5.11
+    restart: unless-stopped
+
+  # ========== DATA LAYER ==========
+  
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: librarytech-postgres
+    environment:
+      POSTGRES_DB: librarytech_db
+      POSTGRES_USER: librarytech
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-librarytech123}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infrastructure/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    networks:
+      data:
+        ipv4_address: 10.10.4.10
+      backend:
+        ipv4_address: 10.10.2.30
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U librarytech"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # HashiCorp Vault (Secrets Management)
+  vault:
+    image: hashicorp/vault:1.15
+    container_name: librarytech-vault
+    cap_add:
+      - IPC_LOCK
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: ${VAULT_ROOT_TOKEN:-root-token}
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+      VAULT_ADDR: http://0.0.0.0:8200
+    volumes:
+      - vault_data:/vault/data
+      - ./vault/policies:/vault/policies
+    ports:
+      - "8200:8200"
+    networks:
+      data:
+        ipv4_address: 10.10.4.11
+      backend:
+        ipv4_address: 10.10.2.31
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "vault", "status"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # ========== APPLICATION LAYER ==========
+  
+  # Flask Application
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: librarytech-app
+    environment:
+      - DATABASE_URL=postgresql://librarytech:${DB_PASSWORD:-librarytech123}@postgres:5432/librarytech_db
+      - SECRET_KEY=${SECRET_KEY:-dev-secret-key-change-me}
+      - FLASK_ENV=production
+      - VAULT_ADDR=http://vault:8200
+      - VAULT_TOKEN=${VAULT_ROOT_TOKEN:-root-token}
+    volumes:
+      - ./app:/app/app
+      - ./ssl_certs:/app/ssl:ro
+    ports:
+      - "8000:8000"
+    networks:
+      frontend:
+        ipv4_address: 10.10.1.10
+      backend:
+        ipv4_address: 10.10.2.10
+    depends_on:
+      - postgres
+      - vault
+      - dns
+      - ntp
+    restart: unless-stopped
+    extra_hosts:
+      - "bibliotech.com.br:10.10.1.10"
+
+  # Nginx Reverse Proxy with SSL
+  nginx:
+    image: nginx:alpine
+    container_name: librarytech-nginx
+    volumes:
+      - ./infrastructure/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./infrastructure/nginx/conf.d:/etc/nginx/conf.d:ro
+      - ./ssl_certs:/etc/nginx/ssl:ro
+    ports:
+      - "80:80"
+      - "443:443"
+    networks:
+      frontend:
+        ipv4_address: 10.10.1.11
+    depends_on:
+      - app
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/nginx-health 2>&1 | grep -q healthy || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ========== MONITORING LAYER ==========
+  
+  # Prometheus (Metrics Collection)
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: librarytech-prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
+      - '--web.console.templates=/usr/share/prometheus/consoles'
+      - '--web.enable-lifecycle'
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/alerts:/etc/prometheus/alerts:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      monitoring:
+        ipv4_address: 10.10.3.10
+      backend:
+        ipv4_address: 10.10.2.20
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:9090/-/healthy"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Grafana (Visualization)
+  grafana:
+    image: grafana/grafana:latest
+    container_name: librarytech-grafana
+    environment:
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
+      - GF_SERVER_ROOT_URL=http://bibliotech.com.br:3000
+      - GF_INSTALL_PLUGINS=grafana-clock-panel,grafana-simple-json-datasource,grafana-piechart-panel
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards
+    ports:
+      - "3000:3000"
+    networks:
+      monitoring:
+        ipv4_address: 10.10.3.11
+    depends_on:
+      - prometheus
+      - loki
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Loki (Log Aggregation)
+  loki:
+    image: grafana/loki:latest
+    container_name: librarytech-loki
+    command: -config.file=/etc/loki/loki-config.yml
+    volumes:
+      - ./monitoring/loki/loki-config.yml:/etc/loki/loki-config.yml:ro
+      - loki_data:/loki
+    ports:
+      - "3100:3100"
+    networks:
+      monitoring:
+        ipv4_address: 10.10.3.12
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/usr/bin/loki", "--version"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Promtail (Log Shipper)
+  promtail:
+    image: grafana/promtail:latest
+    container_name: librarytech-promtail
+    command: -config.file=/etc/promtail/promtail-config.yml
+    volumes:
+      - ./monitoring/promtail/promtail-config.yml:/etc/promtail/promtail-config.yml:ro
+      - /var/log:/var/log:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+    networks:
+      monitoring:
+        ipv4_address: 10.10.3.13
+    depends_on:
+      - loki
+    restart: unless-stopped
+
+  # Node Exporter (System Metrics)
+  node-exporter:
+    image: prom/node-exporter:latest
+    container_name: librarytech-node-exporter
+    command:
+      - '--path.procfs=/host/proc'
+      - '--path.sysfs=/host/sys'
+      - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+    ports:
+      - "9100:9100"
+    networks:
+      monitoring:
+        ipv4_address: 10.10.3.14
+    restart: unless-stopped
+
+  # PostgreSQL Exporter (Database Metrics)
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:latest
+    container_name: librarytech-postgres-exporter
+    environment:
+      DATA_SOURCE_NAME: postgresql://librarytech:${DB_PASSWORD:-librarytech123}@postgres:5432/librarytech_db?sslmode=disable
+    ports:
+      - "9187:9187"
+    networks:
+      data:
+        ipv4_address: 10.10.4.20
+      monitoring:
+        ipv4_address: 10.10.3.15
+    depends_on:
+      - postgres
+    restart: unless-stopped
