@@ -1,0 +1,233 @@
+# GitLab CI/CD Pipeline para LibraryTech Solutions
+# Pipeline completo: Build → Test → Security → Deploy
+
+stages:
+  - test
+  - build
+  - security
+  - deploy
+  - monitor
+
+variables:
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+  IMAGE_NAME: $CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA
+  IMAGE_LATEST: $CI_REGISTRY_IMAGE:latest
+
+# Cache dependencies
+cache:
+  paths:
+    - .pip-cache/
+
+before_script:
+  - echo "Pipeline iniciado para commit $CI_COMMIT_SHORT_SHA"
+  - echo "Branch: $CI_COMMIT_REF_NAME"
+
+# ========== TEST STAGE ==========
+
+lint:
+  stage: test
+  image: python:3.11-slim
+  script:
+    - pip install flake8 black isort
+    - echo "Verificando formatação com Black..."
+    - black --check app/ || true
+    - echo "Verificando imports com isort..."
+    - isort --check-only app/ || true
+    - echo "Verificando código com flake8..."
+    - flake8 app/ --max-line-length=120 --ignore=E501,W503 || true
+  only:
+    - branches
+  allow_failure: true
+
+unit-tests:
+  stage: test
+  image: python:3.11-slim
+  services:
+    - postgres:15-alpine
+  variables:
+    POSTGRES_DB: test_db
+    POSTGRES_USER: test_user
+    POSTGRES_PASSWORD: test_password
+    DATABASE_URL: postgresql://test_user:test_password@postgres:5432/test_db
+  before_script:
+    - apt-get update && apt-get install -y gcc libpq-dev
+    - pip install --cache-dir=.pip-cache -r requirements.txt
+  script:
+    - echo "Executando testes unitários..."
+    - pytest tests/ -v --cov=app --cov-report=term --cov-report=xml --cov-report=html
+    - echo "Cobertura de testes gerada"
+  coverage: '/(?i)total.*? (100(?:\.0+)?\%|[1-9]?\d(?:\.\d+)?\%)$/'
+  artifacts:
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+    paths:
+      - htmlcov/
+    expire_in: 1 week
+  only:
+    - branches
+
+# ========== BUILD STAGE ==========
+
+build-docker:
+  stage: build
+  image: docker:24-dind
+  services:
+    - docker:24-dind
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - echo "Construindo imagem Docker..."
+    - docker build -t $IMAGE_NAME -t $IMAGE_LATEST .
+    - echo "Testando imagem..."
+    - docker run --rm $IMAGE_NAME python --version
+    - echo "Publicando imagem no registry..."
+    - docker push $IMAGE_NAME
+    - docker push $IMAGE_LATEST
+    - echo "Imagem publicada: $IMAGE_NAME"
+  only:
+    - main
+    - develop
+    - tags
+
+# ========== SECURITY STAGE ==========
+
+security-scan:
+  stage: security
+  image: aquasec/trivy:latest
+  script:
+    - echo "Executando scan de segurança na imagem Docker..."
+    - trivy image --severity HIGH,CRITICAL --no-progress --format table $IMAGE_NAME
+    - trivy image --severity HIGH,CRITICAL --no-progress --format json --output trivy-report.json $IMAGE_NAME
+  artifacts:
+    paths:
+      - trivy-report.json
+    expire_in: 1 week
+  only:
+    - main
+    - develop
+  allow_failure: true
+
+dependency-check:
+  stage: security
+  image: python:3.11-slim
+  script:
+    - pip install safety
+    - echo "Verificando vulnerabilidades em dependências..."
+    - safety check --json -r requirements.txt || true
+  only:
+    - branches
+  allow_failure: true
+
+# ========== DEPLOY STAGE ==========
+
+deploy-staging:
+  stage: deploy
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache openssh-client
+    - eval $(ssh-agent -s)
+    - echo "$SSH_PRIVATE_KEY" | tr -d '\r' | ssh-add -
+    - mkdir -p ~/.ssh
+    - chmod 700 ~/.ssh
+    - ssh-keyscan $STAGING_SERVER >> ~/.ssh/known_hosts
+  script:
+    - echo "Fazendo deploy para ambiente de staging..."
+    - |
+      ssh $STAGING_USER@$STAGING_SERVER << 'EOF'
+        cd /opt/librarytech
+        docker-compose pull app
+        docker-compose up -d app
+        docker-compose ps
+      EOF
+    - echo "Deploy para staging concluído"
+  environment:
+    name: staging
+    url: https://staging.bibliotech.com.br
+  only:
+    - develop
+  when: manual
+
+deploy-production:
+  stage: deploy
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache openssh-client
+    - eval $(ssh-agent -s)
+    - echo "$SSH_PRIVATE_KEY" | tr -d '\r' | ssh-add -
+    - mkdir -p ~/.ssh
+    - chmod 700 ~/.ssh
+    - ssh-keyscan $PRODUCTION_SERVER >> ~/.ssh/known_hosts
+  script:
+    - echo "Fazendo deploy para ambiente de produção..."
+    - |
+      ssh $PRODUCTION_USER@$PRODUCTION_SERVER << 'EOF'
+        cd /opt/librarytech
+        docker-compose pull
+        docker-compose up -d
+        docker-compose ps
+        echo "Aguardando aplicação inicializar..."
+        sleep 10
+        curl -f http://localhost:8000/health/ || exit 1
+      EOF
+    - echo "Deploy para produção concluído com sucesso!"
+  environment:
+    name: production
+    url: https://bibliotech.com.br
+  only:
+    - main
+    - tags
+  when: manual
+
+# ========== MONITOR STAGE ==========
+
+health-check:
+  stage: monitor
+  image: curlimages/curl:latest
+  script:
+    - echo "Verificando saúde da aplicação..."
+    - curl -f $PRODUCTION_URL/health/ || exit 1
+    - echo "Aplicação está saudável!"
+  only:
+    - main
+  when: on_success
+  allow_failure: true
+
+performance-test:
+  stage: monitor
+  image: grafana/k6:latest
+  script:
+    - echo "Executando testes de performance..."
+    - |
+      cat << 'EOF' > loadtest.js
+      import http from 'k6/http';
+      import { check, sleep } from 'k6';
+      
+      export let options = {
+        stages: [
+          { duration: '1m', target: 10 },
+          { duration: '3m', target: 50 },
+          { duration: '1m', target: 0 },
+        ],
+        thresholds: {
+          http_req_duration: ['p(95)<500'],
+          http_req_failed: ['rate<0.05'],
+        },
+      };
+      
+      export default function () {
+        let res = http.get(process.env.PRODUCTION_URL);
+        check(res, {
+          'status is 200': (r) => r.status === 200,
+          'response time < 500ms': (r) => r.timings.duration < 500,
+        });
+        sleep(1);
+      }
+      EOF
+    - k6 run loadtest.js
+  only:
+    - main
+  when: manual
+  allow_failure: true

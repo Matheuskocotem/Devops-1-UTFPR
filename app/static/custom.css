@@ -1,0 +1,28 @@
+"""
+LibraryTech Solutions - Sistema de Gestão de Biblioteca
+Customização do tema e branding
+"""
+
+# Custom CSS será aplicado via templates
+CUSTOM_CSS = """
+:root {
+    --primary-color: #0066cc;      /* Azul LibraryTech */
+    --secondary-color: #00a86b;    /* Verde */
+    --accent-color: #004d99;       /* Azul escuro */
+}
+
+.navbar-brand {
+    color: var(--primary-color) !important;
+    font-weight: bold;
+}
+
+.btn-primary {
+    background-color: var(--primary-color);
+    border-color: var(--primary-color);
+}
+
+.btn-primary:hover {
+    background-color: var(--accent-color);
+    border-color: var(--accent-color);
+}
+"""

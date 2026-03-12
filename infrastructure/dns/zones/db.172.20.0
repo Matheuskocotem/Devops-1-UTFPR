@@ -1,0 +1,15 @@
+; Reverse zone for 10.10.1.0/24
+$TTL    604800
+@       IN      SOA     ns1.bibliotech.com.br. admin.bibliotech.com.br. (
+                        2024030701 ; Serial
+                        604800     ; Refresh
+                        86400      ; Retry
+                        2419200    ; Expire
+                        604800 )   ; Negative Cache TTL
+
+; Name servers
+@       IN      NS      ns1.bibliotech.com.br.
+
+; PTR records - network 10.10.1.0/24
+10      IN      PTR     app.bibliotech.com.br.
+11      IN      PTR     www.bibliotech.com.br.

@@ -1,0 +1,30 @@
+; Zone file for bibliotech.com.br
+$TTL    604800
+@       IN      SOA     ns1.bibliotech.com.br. admin.bibliotech.com.br. (
+                        2024030701 ; Serial
+                        604800     ; Refresh
+                        86400      ; Retry
+                        2419200    ; Expire
+                        604800 )   ; Negative Cache TTL
+
+; Name servers
+@       IN      NS      ns1.bibliotech.com.br.
+
+; A records
+ns1             IN      A       10.10.5.10
+bibliotech      IN      A       10.10.1.11
+www             IN      A       10.10.1.11
+app             IN      A       10.10.1.10
+grafana         IN      A       10.10.3.11
+prometheus      IN      A       10.10.3.10
+vault           IN      A       10.10.4.11
+db              IN      A       10.10.4.10
+
+; CNAME records
+monitor         IN      CNAME   grafana
+metrics         IN      CNAME   prometheus
+secrets         IN      CNAME   vault
+
+; Service records
+_http._tcp      IN      SRV     0 5 80 www.bibliotech.com.br.
+_https._tcp     IN      SRV     0 5 443 www.bibliotech.com.br.
